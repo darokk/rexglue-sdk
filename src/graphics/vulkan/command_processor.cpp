@@ -29,6 +29,9 @@
 #include <rex/dbg.h>
 #include <rex/logging.h>
 #include <rex/math.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include <rex/thread.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/flags.h>
@@ -872,8 +875,16 @@ void VulkanCommandProcessor::InvalidateVertexBufferResidencyRange(uint32_t first
     return;
   }
   last_vfetch = std::min(last_vfetch, uint32_t(vertex_buffer_states_.size() - 1));
-  for (uint32_t vfetch_index = first_vfetch; vfetch_index <= last_vfetch; ++vfetch_index) {
-    InvalidateVertexBufferResidency(vfetch_index);
+  // A word of bits at a time instead of bit by bit.
+  for (uint32_t word = first_vfetch >> 6; word <= last_vfetch >> 6; ++word) {
+    uint64_t bits = UINT64_MAX;
+    if (word == first_vfetch >> 6) {
+      bits &= UINT64_MAX << (first_vfetch & 63);
+    }
+    if (word == last_vfetch >> 6 && (last_vfetch & 63) != 63) {
+      bits &= (uint64_t(1) << ((last_vfetch & 63) + 1)) - 1;
+    }
+    vertex_buffers_in_sync_[word] &= ~bits;
   }
 }
 
@@ -2609,7 +2620,30 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
     // aren't recomputed for identical writes.
     uint32_t* dest = register_file_->values + start_index;
     uint32_t first_changed = UINT32_MAX, last_changed = 0;
-    for (uint32_t i = 0; i < num_registers; ++i) {
+    uint32_t i = 0;
+#if defined(__AVX2__)
+    // 8 at a time: byte swap, compare, store, and note the first and last
+    // changed register.
+    const __m256i swap_bytes = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13,
+                                                12, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14,
+                                                13, 12);
+    for (; i + 8 <= num_registers; i += 8) {
+      const __m256i value = _mm256_shuffle_epi8(
+          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + i)), swap_bytes);
+      __m256i* const dest_ptr = reinterpret_cast<__m256i*>(dest + i);
+      const uint32_t same = uint32_t(_mm256_movemask_ps(
+          _mm256_castsi256_ps(_mm256_cmpeq_epi32(value, _mm256_loadu_si256(dest_ptr)))));
+      if (same != 0xFF) {
+        _mm256_storeu_si256(dest_ptr, value);
+        const uint32_t changed = ~same & 0xFF;
+        if (first_changed == UINT32_MAX) {
+          first_changed = i + rex::tzcnt(changed);
+        }
+        last_changed = i + 31 - rex::lzcnt(changed);
+      }
+    }
+#endif
+    for (; i < num_registers; ++i) {
       uint32_t value;
       std::memcpy(&value, base + i, sizeof(value));
       value = rex::byte_swap(value);
