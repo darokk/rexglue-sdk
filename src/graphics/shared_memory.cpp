@@ -39,7 +39,7 @@ REXCVAR_DEFINE_BOOL(shared_memory_protect_ahead, true, "GPU",
                     "protection by themselves")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-REXCVAR_DEFINE_BOOL(shared_memory_streaming_blocks, false, "GPU",
+REXCVAR_DEFINE_BOOL(shared_memory_streaming_blocks, true, "GPU",
                     "Stop write-protecting 256 KB blocks of memory that the game keeps "
                     "rewriting while the GPU thread reads them piece by piece (several "
                     "mprotect calls per block every frame). Their pages are compared with the "
