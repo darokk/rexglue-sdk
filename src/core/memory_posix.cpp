@@ -327,9 +327,11 @@ std::atomic<uint64_t> g_protect_readonly_ns[2]{};
 std::atomic<uint64_t> g_protect_writable_calls[2]{};
 std::atomic<uint64_t> g_protect_writable_ns[2]{};
 thread_local bool t_protect_stats_gpu_commands = false;
+std::atomic<bool> g_protect_timing{false};
 }  // namespace
 
 void SetProtectStatsGpuCommandThread() { t_protect_stats_gpu_commands = true; }
+void EnableProtectTiming() { g_protect_timing.store(true, std::memory_order_relaxed); }
 
 ProtectStats GetProtectStats() {
   return {g_protect_calls.load(std::memory_order_relaxed),
@@ -451,18 +453,23 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
 #endif
 
   uint32_t prot = ToPosixProtectFlags(access);
-  const auto mprotect_start = std::chrono::steady_clock::now();
-  int ret = mprotect(base_address, length, prot);
-  const uint64_t mprotect_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                            std::chrono::steady_clock::now() - mprotect_start)
-                                            .count());
-  const int stats_thread = t_protect_stats_gpu_commands ? 0 : 1;
-  if (access == PageAccess::kReadOnly) {
-    g_protect_readonly_calls[stats_thread].fetch_add(1, std::memory_order_relaxed);
-    g_protect_readonly_ns[stats_thread].fetch_add(mprotect_ns, std::memory_order_relaxed);
-  } else if (access == PageAccess::kReadWrite) {
-    g_protect_writable_calls[stats_thread].fetch_add(1, std::memory_order_relaxed);
-    g_protect_writable_ns[stats_thread].fetch_add(mprotect_ns, std::memory_order_relaxed);
+  int ret;
+  if (!g_protect_timing.load(std::memory_order_relaxed)) {
+    ret = mprotect(base_address, length, prot);
+  } else {
+    const auto mprotect_start = std::chrono::steady_clock::now();
+    ret = mprotect(base_address, length, prot);
+    const uint64_t mprotect_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now() - mprotect_start)
+                                              .count());
+    const int stats_thread = t_protect_stats_gpu_commands ? 0 : 1;
+    if (access == PageAccess::kReadOnly) {
+      g_protect_readonly_calls[stats_thread].fetch_add(1, std::memory_order_relaxed);
+      g_protect_readonly_ns[stats_thread].fetch_add(mprotect_ns, std::memory_order_relaxed);
+    } else if (access == PageAccess::kReadWrite) {
+      g_protect_writable_calls[stats_thread].fetch_add(1, std::memory_order_relaxed);
+      g_protect_writable_ns[stats_thread].fetch_add(mprotect_ns, std::memory_order_relaxed);
+    }
   }
   if (ret != 0) {
     REXSYS_ERROR("mprotect({}, 0x{:X}, {}) failed: {} ({})", base_address, length, prot,

@@ -128,6 +128,9 @@ struct ProtectStats {
 };
 // Marks the calling thread as the GPU command thread for ProtectStats.
 void SetProtectStatsGpuCommandThread();
+// The split by direction and thread, and the mprotect times, are only
+// collected once enabled (by the performance report).
+void EnableProtectTiming();
 ProtectStats GetProtectStats();
 // Called from the fault handler (async-signal-safe): counts the fault, and by
 // thread and guest page for TakeWatchFaultDetail.

@@ -1705,6 +1705,7 @@ std::string CommandProcessor::HostPerfReport(double seconds) {
   auto per_frame = [&](uint64_t now_value, uint64_t then_value) {
     return uint64_t(double(now_value - then_value) / frames + 0.5);
   };
+  rex::memory::EnableProtectTiming();
   const rex::memory::ProtectStats protect = rex::memory::GetProtectStats();
   const uint64_t texture_loads = g_frame_events.texture_loads.load(std::memory_order_relaxed);
   const uint64_t upload_bytes = g_frame_events.upload_bytes.load(std::memory_order_relaxed);

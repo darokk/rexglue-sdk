@@ -125,8 +125,17 @@ int32_t GetShaderDepthBiasUnits(const Shader* pixel_shader) {
     return 0;
   }
   const std::string& bias_shader = REXCVAR_GET(depth_bias_shader);
-  if (bias_shader.empty() ||
-      std::strtoull(bias_shader.c_str(), nullptr, 16) != pixel_shader->ucode_data_hash()) {
+  if (bias_shader.empty()) {
+    return 0;
+  }
+  // Parsed again only when the setting changes (this runs for every draw).
+  thread_local std::string parsed_text;
+  thread_local uint64_t parsed_hash = 0;
+  if (bias_shader != parsed_text) {
+    parsed_text = bias_shader;
+    parsed_hash = std::strtoull(bias_shader.c_str(), nullptr, 16);
+  }
+  if (parsed_hash != pixel_shader->ucode_data_hash()) {
     return 0;
   }
   return REXCVAR_GET(depth_bias_shader_units);
