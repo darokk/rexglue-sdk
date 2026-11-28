@@ -62,6 +62,16 @@ struct FrameEvents {
   std::atomic<uint64_t> occlusion_reported_visible{0};
   std::atomic<uint64_t> occlusion_split{0};
   std::atomic<uint64_t> occlusion_unpaired{0};
+  // Streaming blocks (shared_memory_streaming_blocks): pages checked by
+  // content on request, of those found changed, blocks promoted and demoted,
+  // the number of streaming blocks summed over frames, and streaming pages a
+  // new texture watch made protected and re-checked.
+  std::atomic<uint64_t> streaming_pages_checked{0};
+  std::atomic<uint64_t> streaming_pages_changed{0};
+  std::atomic<uint64_t> streaming_promotions{0};
+  std::atomic<uint64_t> streaming_demotions{0};
+  std::atomic<uint64_t> streaming_block_frames{0};
+  std::atomic<uint64_t> streaming_watch_rechecks{0};
   std::atomic<uint64_t> shader_translations{0};
   std::atomic<uint64_t> pipelines_created{0};
 };

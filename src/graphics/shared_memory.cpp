@@ -17,6 +17,7 @@
 #include <rex/bit.h>
 #include <rex/cvar.h>
 #include <rex/dbg.h>
+#include <rex/graphics/frame_events.h>
 #include <rex/graphics/shared_memory.h>
 #include <rex/hash.h>
 #include <rex/math.h>
@@ -38,7 +39,26 @@ REXCVAR_DEFINE_BOOL(shared_memory_protect_ahead, true, "GPU",
                     "protection by themselves")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(shared_memory_streaming_blocks, false, "GPU",
+                    "Stop write-protecting 256 KB blocks of memory that the game keeps "
+                    "rewriting while the GPU thread reads them piece by piece (several "
+                    "mprotect calls per block every frame). Their pages are compared with the "
+                    "data last uploaded on every request instead, and uploaded if changed. "
+                    "Pages holding textures stay protected")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 namespace rex::graphics {
+
+namespace {
+// A block becomes streaming after this many piecewise protects in one frame.
+constexpr uint8_t kStreamingPromoteProtects = 3;
+// Page checks per frame a streaming block may take per protect it saved (a
+// protect costs about as much as 20-25 page hashes on the Steam Deck).
+constexpr uint32_t kStreamingChecksPerProtect = 24;
+constexpr uint32_t kStreamingChecksMin = 96;
+// Frames without a changed page before a block is protected again.
+constexpr uint8_t kStreamingIdleFrames = 120;
+}  // namespace
 
 SharedMemory::SharedMemory(memory::Memory& memory) : memory_(memory) {
   page_size_log2_ = rex::log2_ceil(uint32_t(rex::memory::page_size()));
@@ -55,6 +75,14 @@ void SharedMemory::InitializeCommon() {
   system_page_flags_unprotected_.assign(num_system_page_flags_, 0);
   protect_ahead_block_scores_.assign(num_system_page_flags_, 0);
   page_content_hashes_.assign(size_t(kBufferSize >> page_size_log2_), 0);
+  streaming_pages_.assign(num_system_page_flags_, 0);
+  streaming_protects_.assign(num_system_page_flags_, 0);
+  streaming_checks_.assign(num_system_page_flags_, 0);
+  streaming_changed_.assign(num_system_page_flags_, 0);
+  streaming_idle_frames_.assign(num_system_page_flags_, 0);
+  streaming_cooldown_.assign(num_system_page_flags_, 0);
+  streaming_promote_protects_.assign(num_system_page_flags_, 0);
+  streaming_block_count_ = 0;
 
   memory_invalidation_callback_handle_ =
       memory_.RegisterPhysicalMemoryInvalidationCallback(MemoryInvalidationCallbackThunk, this);
@@ -109,6 +137,18 @@ void SharedMemory::ShutdownCommon() {
   system_page_flags_valid_and_gpu_written_.shrink_to_fit();
   page_content_hashes_.clear();
   page_content_hashes_.shrink_to_fit();
+  for (auto* v : {&streaming_protects_, &streaming_changed_, &streaming_idle_frames_,
+                  &streaming_cooldown_, &streaming_promote_protects_}) {
+    v->clear();
+    v->shrink_to_fit();
+  }
+  streaming_pages_.clear();
+  streaming_pages_.shrink_to_fit();
+  streaming_checks_.clear();
+  streaming_checks_.shrink_to_fit();
+  streaming_block_count_ = 0;
+  streaming_watch_pending_.clear();
+  streaming_watch_pending_any_.store(false, std::memory_order_relaxed);
   num_system_page_flags_ = 0;
 }
 
@@ -303,6 +343,41 @@ SharedMemory::WatchHandle SharedMemory::WatchMemoryRange(uint32_t start, uint32_
     watch_buckets_[i] = node;
   }
 
+  // Watched pages can't be streaming: a write to them must fire the watch.
+  // Streaming pages the watch covers stop being streaming, and the ones not
+  // valid (and maybe not protected) are protected and compared with the data
+  // the texture was just loaded from before anything else is requested.
+  if (streaming_block_count_) {
+    bool any_pending = false;
+    for (uint32_t block = watch_page_first >> 6; block <= watch_page_last >> 6; ++block) {
+      uint64_t bits = UINT64_MAX;
+      if (block == watch_page_first >> 6) {
+        bits &= ~((uint64_t(1) << (watch_page_first & 63)) - 1);
+      }
+      if (block == watch_page_last >> 6 && (watch_page_last & 63) != 63) {
+        bits &= (uint64_t(1) << ((watch_page_last & 63) + 1)) - 1;
+      }
+      bits &= streaming_pages_[block];
+      if (!bits) {
+        continue;
+      }
+      streaming_pages_[block] &= ~bits;
+      if (!streaming_pages_[block]) {
+        --streaming_block_count_;
+      }
+      bits &= ~system_page_flags_valid_[block];
+      while (bits) {
+        const uint32_t page = (block << 6) + rex::tzcnt(bits);
+        bits &= bits - 1;
+        streaming_watch_pending_.emplace_back(page, page_content_hashes_[page]);
+        any_pending = true;
+      }
+    }
+    if (any_pending) {
+      streaming_watch_pending_any_.store(true, std::memory_order_release);
+    }
+  }
+
   return reinterpret_cast<WatchHandle>(range);
 }
 
@@ -420,6 +495,10 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
               page_content_hashes_.begin() + valid_page_last + 1, uint64_t(0));
   }
 
+  // Whether streaming pages (which are neither marked valid nor protected
+  // after an upload from guest memory) are in the range.
+  bool any_streaming = false;
+
   {
     auto global_lock = global_critical_region_.Acquire();
 
@@ -431,22 +510,31 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
       if (i == valid_block_last && (valid_page_last & 63) != 63) {
         valid_bits &= (uint64_t(1) << ((valid_page_last & 63) + 1)) - 1;
       }
-      system_page_flags_valid_[i] |= valid_bits;
       uint64_t& gpu_written = system_page_flags_valid_and_gpu_written_[i];
       gpu_written = written_by_gpu ? (gpu_written | valid_bits) : (gpu_written & ~valid_bits);
+      if (!written_by_gpu && (streaming_pages_[i] & valid_bits)) {
+        any_streaming = true;
+        valid_bits &= ~streaming_pages_[i];
+      }
+      system_page_flags_valid_[i] |= valid_bits;
       system_page_flags_unprotected_[i] &= ~valid_bits;
+    }
+
+    if (!written_by_gpu && !any_streaming && streaming_protects_[valid_block_first] < 255) {
+      ++streaming_protects_[valid_block_first];
     }
 
     // Protect the rest of the run a CPU write unprotected along with this
     // part: the other pages stay invalid, and are uploaded when requested
     // without another mprotect. (A CPU write to one of them before that costs
     // one wasted fault - see the scores in MemoryInvalidationCallback.)
-    if (!written_by_gpu && REXCVAR_GET(shared_memory_protect_ahead)) {
+    if (!written_by_gpu && !any_streaming && REXCVAR_GET(shared_memory_protect_ahead)) {
       const uint32_t page_count = uint32_t(num_system_page_flags_) << 6;
       auto take_unprotected = [&](uint32_t page) {
         uint64_t& flags = system_page_flags_unprotected_[page >> 6];
         const uint64_t bit = uint64_t(1) << (page & 63);
-        if (!(flags & bit) || (protect_ahead_block_scores_[page >> 6] & 0x80)) {
+        if (!(flags & bit) || (protect_ahead_block_scores_[page >> 6] & 0x80) ||
+            (streaming_pages_[page >> 6] & bit)) {
           return false;
         }
         flags &= ~bit;
@@ -464,11 +552,183 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
     }
   }
 
-  if (memory_invalidation_callback_handle_) {
+  if (!memory_invalidation_callback_handle_) {
+    return;
+  }
+  if (!any_streaming) {
     memory().EnablePhysicalMemoryAccessCallbacks(
         protect_page_first << page_size_log2_,
         (protect_page_last - protect_page_first + 1) << page_size_log2_, true, false);
+    return;
   }
+  // Protect only the runs of pages that aren't streaming (streaming_pages_ is
+  // only changed on this thread, so reading it unlocked is fine).
+  uint32_t run_start = UINT32_MAX;
+  for (uint32_t page = valid_page_first; page <= valid_page_last + 1; ++page) {
+    const bool protect = page <= valid_page_last &&
+                         !(streaming_pages_[page >> 6] & (uint64_t(1) << (page & 63)));
+    if (protect) {
+      if (run_start == UINT32_MAX) {
+        run_start = page;
+      }
+    } else if (run_start != UINT32_MAX) {
+      memory().EnablePhysicalMemoryAccessCallbacks(
+          run_start << page_size_log2_, (page - run_start) << page_size_log2_, true, false);
+      run_start = UINT32_MAX;
+    }
+  }
+}
+
+uint64_t SharedMemory::GetWatchedPagesInBlock(uint32_t block) const {
+  const uint32_t page_first = block << 6;
+  const uint32_t page_last = page_first + 63;
+  const uint32_t bucket = (page_first << page_size_log2_) >> kWatchBucketSizeLog2;
+  uint64_t watched = 0;
+  for (const WatchNode* node = watch_buckets_[bucket]; node; node = node->bucket_node_next) {
+    const WatchRange* range = node->range;
+    if (range->page_first > page_last || range->page_last < page_first) {
+      continue;
+    }
+    const uint32_t first = std::max(range->page_first, page_first) - page_first;
+    const uint32_t last = std::min(range->page_last, page_last) - page_first;
+    uint64_t bits = ~((uint64_t(1) << first) - 1);
+    if (last != 63) {
+      bits &= (uint64_t(1) << (last + 1)) - 1;
+    }
+    watched |= bits;
+  }
+  return watched;
+}
+
+void SharedMemory::DemoteStreamingBlock(uint32_t block, uint8_t cooldown) {
+  // The pages stay invalid and unprotected: the next request uploads and
+  // protects them the usual way.
+  if (streaming_pages_[block]) {
+    streaming_pages_[block] = 0;
+    --streaming_block_count_;
+    CountFrameEvent(g_frame_events.streaming_demotions);
+  }
+  streaming_cooldown_[block] = cooldown;
+}
+
+void SharedMemory::ProcessStreamingWatchPending() {
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    streaming_watch_processing_.swap(streaming_watch_pending_);
+    streaming_watch_pending_.clear();
+    streaming_watch_pending_any_.store(false, std::memory_order_relaxed);
+  }
+  auto& pending = streaming_watch_processing_;
+  if (pending.empty()) {
+    return;
+  }
+  CountFrameEvent(g_frame_events.streaming_watch_rechecks, pending.size());
+  std::sort(pending.begin(), pending.end());
+  // Protect first (pages may have been left writable by a CPU write), then
+  // compare: a write after the protection fires the watch through the fault,
+  // a write before it shows as a changed page.
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    for (const auto& entry : pending) {
+      system_page_flags_unprotected_[entry.first >> 6] &= ~(uint64_t(1) << (entry.first & 63));
+    }
+  }
+  for (size_t i = 0; i < pending.size();) {
+    size_t j = i + 1;
+    while (j < pending.size() && pending[j].first <= pending[j - 1].first + 1) {
+      ++j;
+    }
+    memory().EnablePhysicalMemoryAccessCallbacks(
+        pending[i].first << page_size_log2_,
+        (pending[j - 1].first - pending[i].first + 1) << page_size_log2_, true, false);
+    i = j;
+  }
+  const uint32_t page_size = uint32_t(1) << page_size_log2_;
+  for (const auto& entry : pending) {
+    const uint32_t page = entry.first;
+    uint64_t hash = XXH3_64bits(memory().TranslatePhysical(page << page_size_log2_), page_size);
+    hash = hash ? hash : 1;
+    const uint64_t bit = uint64_t(1) << (page & 63);
+    bool fire = true;
+    if (hash == entry.second && hash == page_content_hashes_[page]) {
+      auto global_lock = global_critical_region_.Acquire();
+      // Unless a CPU write already invalidated it again.
+      if (!(system_page_flags_unprotected_[page >> 6] & bit)) {
+        system_page_flags_valid_[page >> 6] |= bit;
+        system_page_flags_valid_and_gpu_written_[page >> 6] &= ~bit;
+      }
+      fire = false;
+    }
+    if (fire) {
+      // The texture may hold data older than guest memory: reload it.
+      FireWatches(page, page, false);
+    }
+  }
+  pending.clear();
+}
+
+void SharedMemory::OnFrameBoundary() {
+  if (!num_system_page_flags_) {
+    return;
+  }
+  if (streaming_watch_pending_any_.load(std::memory_order_acquire)) {
+    ProcessStreamingWatchPending();
+  }
+  // Global watches (scaled resolves) need every write to be caught.
+  const bool enabled = REXCVAR_GET(shared_memory_streaming_blocks) &&
+                       memory_invalidation_callback_handle_ && global_watches_.empty();
+  if (!enabled && !streaming_block_count_) {
+    std::fill(streaming_protects_.begin(), streaming_protects_.end(), uint8_t(0));
+    return;
+  }
+  uint32_t candidates[64];
+  uint32_t candidate_count = 0;
+  for (uint32_t block = 0; block < num_system_page_flags_; ++block) {
+    if (streaming_pages_[block]) {
+      uint8_t& idle = streaming_idle_frames_[block];
+      if (streaming_changed_[block]) {
+        idle = 0;
+      } else if (idle < 255) {
+        ++idle;
+      }
+      const uint32_t max_checks =
+          std::max(kStreamingChecksMin,
+                   uint32_t(streaming_promote_protects_[block]) * kStreamingChecksPerProtect);
+      if (!enabled) {
+        DemoteStreamingBlock(block, 0);
+      } else if (streaming_checks_[block] > max_checks) {
+        // Checking costs more than protecting did.
+        DemoteStreamingBlock(block, 240);
+      } else if (idle >= kStreamingIdleFrames) {
+        DemoteStreamingBlock(block, 30);
+      }
+    } else if (streaming_cooldown_[block]) {
+      --streaming_cooldown_[block];
+    } else if (enabled && streaming_protects_[block] >= kStreamingPromoteProtects &&
+               candidate_count < 64) {
+      candidates[candidate_count++] = block;
+    }
+    streaming_checks_[block] = 0;
+    streaming_changed_[block] = 0;
+  }
+  if (candidate_count) {
+    auto global_lock = global_critical_region_.Acquire();
+    for (uint32_t i = 0; i < candidate_count; ++i) {
+      const uint32_t block = candidates[i];
+      const uint64_t pages = ~GetWatchedPagesInBlock(block);
+      if (!pages) {
+        streaming_cooldown_[block] = 120;
+        continue;
+      }
+      streaming_pages_[block] = pages;
+      streaming_promote_protects_[block] = streaming_protects_[block];
+      streaming_idle_frames_[block] = 0;
+      ++streaming_block_count_;
+      CountFrameEvent(g_frame_events.streaming_promotions);
+    }
+  }
+  std::fill(streaming_protects_.begin(), streaming_protects_.end(), uint8_t(0));
+  CountFrameEvent(g_frame_events.streaming_block_frames, streaming_block_count_);
 }
 
 void SharedMemory::UnlinkWatchRange(WatchRange* range) {
@@ -496,6 +756,12 @@ void SharedMemory::UnlinkWatchRange(WatchRange* range) {
 bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, size_t count) {
   if (ranges == nullptr || !count) {
     return true;
+  }
+
+  // Before anything is uploaded: textures loaded from streaming pages must be
+  // checked against what they were loaded from (see WatchMemoryRange).
+  if (streaming_watch_pending_any_.load(std::memory_order_acquire)) {
+    ProcessStreamingWatchPending();
   }
 
   // Fast path: this runs several times per draw, and in the common case every
@@ -544,8 +810,8 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
   }
 
   // Some texture or buffer is empty, for example - safe to draw in this case.
-  std::vector<std::pair<uint32_t, uint32_t>> merged_ranges;
-  merged_ranges.reserve(count);
+  std::vector<std::pair<uint32_t, uint32_t>>& merged_ranges = request_merged_ranges_;
+  merged_ranges.clear();
   for (size_t i = 0; i < count; ++i) {
     uint32_t start = ranges[i].first;
     uint32_t length = ranges[i].second;
@@ -604,6 +870,8 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
     }
     upload_ranges_.emplace_back(page_start, page_count);
   };
+  const uint32_t page_size = uint32_t(1) << page_size_log2_;
+  uint64_t streaming_checked = 0, streaming_changed = 0;
   {
     auto global_lock = global_critical_region_.Acquire();
     for (const std::pair<uint32_t, uint32_t>& range : merged_ranges) {
@@ -622,6 +890,33 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
         if (i == block_last && (page_last & 63) != 63) {
           uint64_t block_inside = (uint64_t(1) << ((page_last & 63) + 1)) - 1;
           block_valid |= ~block_inside;
+        }
+        // Streaming pages are never valid: the GPU copy is up to date if the
+        // guest data still matches what was last uploaded.
+        uint64_t streaming = streaming_pages_[i] & ~block_valid;
+        if (streaming) {
+          uint32_t checked = 0, changed = 0;
+          while (streaming) {
+            const uint32_t bit = rex::tzcnt(streaming);
+            streaming &= streaming - 1;
+            const uint32_t page = (i << 6) + bit;
+            uint64_t hash =
+                XXH3_64bits(memory().TranslatePhysical(page << page_size_log2_), page_size);
+            hash = hash ? hash : 1;
+            ++checked;
+            if (hash == page_content_hashes_[page]) {
+              block_valid |= uint64_t(1) << bit;
+            } else {
+              // Uploaded below, and the upload stores the new fingerprint.
+              ++changed;
+            }
+          }
+          streaming_checks_[i] = uint16_t(std::min(uint32_t(streaming_checks_[i]) + checked,
+                                                   uint32_t(UINT16_MAX)));
+          streaming_changed_[i] =
+              uint8_t(std::min(uint32_t(streaming_changed_[i]) + changed, uint32_t(255)));
+          streaming_checked += checked;
+          streaming_changed += changed;
         }
 
         while (true) {
@@ -654,6 +949,11 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
         append_upload_range(range_start, page_last + 1 - range_start);
       }
     }
+  }
+
+  if (streaming_checked) {
+    CountFrameEvent(g_frame_events.streaming_pages_checked, streaming_checked);
+    CountFrameEvent(g_frame_events.streaming_pages_changed, streaming_changed);
   }
 
   COUNT_profile_set("gpu/shared_memory/request_ranges_count", uint32_t(count));

@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -121,6 +122,11 @@ class SharedMemory {
   // statistics - read without the global critical region).
   bool IsRangeGpuWritten(uint32_t start, uint32_t length) const;
 
+  // Once per guest frame (command processor thread): picks the 64-page blocks
+  // that are checked by content instead of write-protected
+  // (shared_memory_streaming_blocks) for the next frame.
+  void OnFrameBoundary();
+
  protected:
   SharedMemory(memory::Memory& memory);
   // Call in implementation-specific initialization.
@@ -221,6 +227,34 @@ class SharedMemory {
   // Per 64-page block: score of write faults on pages that were protected
   // ahead of their upload (bit 7 set = protecting ahead is off for the block).
   std::vector<uint8_t> protect_ahead_block_scores_;
+
+  // Streaming blocks (shared_memory_streaming_blocks): per 64-page block, the
+  // pages that are never write-protected or marked valid after an upload.
+  // Every request of such a page compares its guest data with its content
+  // fingerprint instead, and uploads it only if it changed. Pages under a
+  // texture watch are never streaming (a texture is only reloaded when a
+  // watch fires). The per-block counters below are command processor thread
+  // only, reset every frame.
+  std::vector<uint64_t> streaming_pages_;
+  std::vector<uint8_t> streaming_protects_;    // piecewise protects this frame
+  std::vector<uint16_t> streaming_checks_;     // pages checked this frame
+  std::vector<uint8_t> streaming_changed_;     // pages found changed this frame
+  std::vector<uint8_t> streaming_idle_frames_; // frames without a change
+  std::vector<uint8_t> streaming_cooldown_;    // frames until promotable again
+  std::vector<uint8_t> streaming_promote_protects_;  // protects that promoted it
+  uint32_t streaming_block_count_ = 0;
+  // Streaming pages a new texture watch covered: they must be protected and
+  // re-checked against the fingerprint the texture was loaded with before the
+  // next request (pairs of page, fingerprint at the time of the watch).
+  std::vector<std::pair<uint32_t, uint64_t>> streaming_watch_pending_;
+  std::atomic<bool> streaming_watch_pending_any_{false};
+  std::vector<std::pair<uint32_t, uint64_t>> streaming_watch_processing_;
+  void ProcessStreamingWatchPending();
+  void DemoteStreamingBlock(uint32_t block, uint8_t cooldown);
+  // Pages of the block under a watch (global critical region held).
+  uint64_t GetWatchedPagesInBlock(uint32_t block) const;
+  // Reused by RequestRanges (command processor thread only).
+  std::vector<std::pair<uint32_t, uint32_t>> request_merged_ranges_;
 
   static std::pair<uint32_t, uint32_t> MemoryInvalidationCallbackThunk(
       void* context_ptr, uint32_t physical_address_start, uint32_t length, bool exact_range);

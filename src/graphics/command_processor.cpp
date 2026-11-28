@@ -403,6 +403,9 @@ void CommandProcessor::SetDesiredSwapPostEffect(SwapPostEffect swap_post_effect)
 }
 
 void CommandProcessor::WorkerThreadMain() {
+#if defined(__linux__)
+  rex::memory::SetProtectStatsGpuCommandThread();
+#endif
   if (!SetupContext()) {
     rex::FatalError("Unable to setup command processor internal state");
     return;
@@ -1331,6 +1334,7 @@ struct HostPerfState {
   uint64_t upload_bytes_skipped_reported = 0;
   // EDRAM emulation counters of the "EDRAM per frame" line.
   uint64_t gpu_emulation_reported[16] = {};
+  uint64_t streaming_reported[6] = {};
   uint64_t occlusion_reported[6] = {};
 };
 
@@ -1711,7 +1715,9 @@ std::string CommandProcessor::HostPerfReport(double seconds) {
   out += fmt::format(
       "\n         per frame: {} draws, {} packets, {} pipeline binds, {} render passes, "
       "{:.1f} submissions | texture sets {} written {} reused, constant sets {}, set binds {} | "
-      "uploads sys {} vs {} ps {} bool {} fetch {} | mprotect {} ({} KB), watch faults {} | "
+      "uploads sys {} vs {} ps {} bool {} fetch {} | mprotect {} ({} KB; GPU thread: read-only {} "
+      "in {:.2f} ms, writable {} in {:.2f} ms; other threads: read-only {} in {:.2f} ms, writable "
+      "{} in {:.2f} ms), watch faults {} | "
       "texture loads {} (+{} unchanged, skipped), {} KB uploaded (+{} KB unchanged, skipped)",
       per_frame(w.draws, p.draws), per_frame(w.packets, p.packets),
       per_frame(w.pipeline_binds, p.pipeline_binds), per_frame(w.render_passes, p.render_passes),
@@ -1727,6 +1733,14 @@ std::string CommandProcessor::HostPerfReport(double seconds) {
       per_frame(w.constant_uploads[4], p.constant_uploads[4]),
       per_frame(protect.protect_calls, s.protect_reported.protect_calls),
       per_frame(protect.protect_bytes, s.protect_reported.protect_bytes) / 1024,
+      per_frame(protect.readonly_calls[0], s.protect_reported.readonly_calls[0]),
+      double(protect.readonly_ns[0] - s.protect_reported.readonly_ns[0]) / frames / 1e6,
+      per_frame(protect.writable_calls[0], s.protect_reported.writable_calls[0]),
+      double(protect.writable_ns[0] - s.protect_reported.writable_ns[0]) / frames / 1e6,
+      per_frame(protect.readonly_calls[1], s.protect_reported.readonly_calls[1]),
+      double(protect.readonly_ns[1] - s.protect_reported.readonly_ns[1]) / frames / 1e6,
+      per_frame(protect.writable_calls[1], s.protect_reported.writable_calls[1]),
+      double(protect.writable_ns[1] - s.protect_reported.writable_ns[1]) / frames / 1e6,
       per_frame(protect.watch_faults, s.protect_reported.watch_faults),
       per_frame(texture_loads, s.texture_loads_reported),
       per_frame(texture_loads_skipped, s.texture_loads_skipped_reported),
@@ -1814,6 +1828,29 @@ std::string CommandProcessor::HostPerfReport(double seconds) {
           "reported visible unmeasured ({} split by a render pass), {} unpaired",
           occlusion_per_frame[0], occlusion_per_frame[1], occlusion_per_frame[2],
           occlusion_per_frame[3], occlusion_per_frame[4], occlusion_per_frame[5]);
+    }
+  }
+
+  {
+    const uint64_t streaming[6] = {
+        g_frame_events.streaming_pages_checked.load(std::memory_order_relaxed),
+        g_frame_events.streaming_pages_changed.load(std::memory_order_relaxed),
+        g_frame_events.streaming_promotions.load(std::memory_order_relaxed),
+        g_frame_events.streaming_demotions.load(std::memory_order_relaxed),
+        g_frame_events.streaming_block_frames.load(std::memory_order_relaxed),
+        g_frame_events.streaming_watch_rechecks.load(std::memory_order_relaxed)};
+    uint64_t streaming_delta[6];
+    for (int i = 0; i < 6; ++i) {
+      streaming_delta[i] = streaming[i] - s.streaming_reported[i];
+      s.streaming_reported[i] = streaming[i];
+    }
+    if (streaming_delta[4] || streaming_delta[2] || streaming_delta[3]) {
+      out += fmt::format(
+          "\n         streaming blocks: {:.1f} on average, {} promoted, {} demoted in the "
+          "window; per frame {:.1f} pages checked, {:.1f} changed; {} texture pages re-checked",
+          double(streaming_delta[4]) / frames, streaming_delta[2], streaming_delta[3],
+          double(streaming_delta[0]) / frames, double(streaming_delta[1]) / frames,
+          streaming_delta[5]);
     }
   }
 

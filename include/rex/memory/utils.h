@@ -117,7 +117,17 @@ struct ProtectStats {
   uint64_t protect_calls;
   uint64_t protect_bytes;
   uint64_t watch_faults;
+  // Split by direction: making pages read-only (watching them) or writable
+  // again (a watch fault or unwatch), with the time spent inside mprotect, and
+  // by thread: [0] the GPU command thread (SetProtectStatsGpuCommandThread), [1]
+  // every other thread.
+  uint64_t readonly_calls[2];
+  uint64_t readonly_ns[2];
+  uint64_t writable_calls[2];
+  uint64_t writable_ns[2];
 };
+// Marks the calling thread as the GPU command thread for ProtectStats.
+void SetProtectStatsGpuCommandThread();
 ProtectStats GetProtectStats();
 // Called from the fault handler (async-signal-safe): counts the fault, and by
 // thread and guest page for TakeWatchFaultDetail.

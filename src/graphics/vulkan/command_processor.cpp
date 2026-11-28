@@ -2613,6 +2613,9 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   SetGpuTimeCategory(kGpuTimeOther);
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
+  if (shared_memory_) {
+    shared_memory_->OnFrameBoundary();
+  }
 
   if (!graphics_system_)
     return;
